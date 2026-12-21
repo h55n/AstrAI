@@ -1,10 +1,14 @@
 """Own the training lifecycle, including failures during startup."""
 
+import json
 import logging
+import os
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Optional
 
+import torch
 import torch.distributed as dist
 
 from astrai.signal_handler import (
@@ -82,6 +86,16 @@ class TrainSession:
             return False
         failed = exc_type is not None
         if failed:
+            context.failed_exception = exc_value
+            if context.is_oom_failure:
+                try:
+                    if context.model is not None:
+                        context.model.zero_grad(set_to_none=True)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            _write_error_report(exc_type, exc_value, context)
             logger.error(
                 "Training failed: %s",
                 exc_value,
@@ -99,3 +113,28 @@ class TrainSession:
         if not failed and cleanup_error is not None:
             raise cleanup_error
         return False
+
+
+def _write_error_report(exc_type, exc_value, context: TrainContext) -> None:
+    """Atomically publish the first failing rank's root cause for the launcher."""
+    report_path = os.environ.get("ASTRAI_ERROR_REPORT_PATH")
+    if not report_path:
+        return
+    target = Path(report_path)
+    if target.exists():
+        return
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    payload = {
+        "rank": rank,
+        "optimizer_step": getattr(context, "optimizer_step", None),
+        "epoch": getattr(context, "epoch", None),
+        "exception_type": exc_type.__name__ if exc_type is not None else "Unknown",
+        "message": str(exc_value),
+        "is_oom": isinstance(exc_value, torch.OutOfMemoryError),
+    }
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        pass

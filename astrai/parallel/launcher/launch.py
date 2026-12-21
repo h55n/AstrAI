@@ -1,10 +1,12 @@
 """Process launcher strategies and child-process lifecycle management."""
 
 import ctypes
+import json
 import logging
 import os
 import signal
 import sys
+import tempfile
 import time
 from abc import ABC, abstractmethod
 from typing import Callable, Dict, Optional
@@ -154,6 +156,13 @@ class LocalStrategy(LaunchStrategy):
             _run_single_rank(0, *args, False)
             return
 
+        report_fd, report_path = tempfile.mkstemp(
+            prefix="astrai-error-", suffix=".json"
+        )
+        os.close(report_fd)
+        os.unlink(report_path)
+        prev_report_env = os.environ.get("ASTRAI_ERROR_REPORT_PATH")
+        os.environ["ASTRAI_ERROR_REPORT_PATH"] = report_path
         install_early_signal_handlers()
         ctx = mp.start_processes(
             _run_single_rank,
@@ -205,6 +214,7 @@ class LocalStrategy(LaunchStrategy):
                     break
             _forward_stop_once()
         except BaseException:
+            _log_child_error_report(report_path)
             logger.warning(
                 "Parent received unexpected exception, terminating children..."
             )
@@ -213,6 +223,15 @@ class LocalStrategy(LaunchStrategy):
                     p.terminate()
             raise
         finally:
+            if prev_report_env is None:
+                os.environ.pop("ASTRAI_ERROR_REPORT_PATH", None)
+            else:
+                os.environ["ASTRAI_ERROR_REPORT_PATH"] = prev_report_env
+            try:
+                if os.path.exists(report_path):
+                    os.unlink(report_path)
+            except OSError:
+                pass
             for sig, handler in original_handlers.items():
                 signal.signal(sig, handler)
             clear_stop_signal()
@@ -267,3 +286,22 @@ def spawn_parallel_fn(
             process_group_timeout,
         )
     strategy.launch(func, **kwargs)
+
+
+def _log_child_error_report(report_path: str) -> None:
+    """Log the real failing rank exception recorded before sibling termination."""
+    try:
+        if not os.path.exists(report_path):
+            return
+        with open(report_path, encoding="utf-8") as fh:
+            report = json.load(fh)
+        logger.error(
+            "Root cause reported by rank %s (step=%s, epoch=%s): %s: %s",
+            report.get("rank"),
+            report.get("optimizer_step"),
+            report.get("epoch"),
+            report.get("exception_type"),
+            report.get("message"),
+        )
+    except (OSError, ValueError):
+        pass
